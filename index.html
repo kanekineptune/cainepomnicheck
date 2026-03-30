@@ -1,0 +1,1162 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>C&amp;A</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #030405;
+      touch-action: none;
+      cursor: crosshair;
+      font-family: Arial, Helvetica, sans-serif;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+  </style>
+<style type="text/css" id="operaUserStyle"></style></head>
+<body>
+  <canvas id="canvas" width="1088" height="933" style="width: 1088px; height: 933px;"></canvas>
+
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    const pointer = {
+      x: 0,
+      y: 0,
+      down: false,
+      activeId: null
+    };
+
+    const feedConfig = {
+      currentTarget: null,
+      currentHoldColor: null,
+      spawnAccumulator: 0,
+      spawnInterval: 24
+    };
+
+    const particles = [];
+
+    const DENSITY_GAIN_PER_PARTICLE = 4;
+    const ABSORB_BONUS = 40;
+    const IDLE_TRIGGER_MS = 5000;
+
+    const SHAPE_BURST_A = 7;
+    const SHAPE_BURST_B = 5;
+    const SHAPE_BURST_WAIT = 5000;
+
+    const mergeState = {
+      active: false,
+      winner: null,
+      loser: null,
+      progress: 0,
+      duration: 5000,
+      startDistance: 0,
+      angle: 0,
+      bonusDensity: 0
+    };
+
+    // Estado que controla a narrativa/Lore bilíngue
+    const loreState = {
+      active: false,
+      phase: -1, // -1 é a espera inicial de 7s.
+      timer: 0,
+      charIndex: 0,
+      displayedText: "",
+      texts: [
+        "Lucas is dead...\n\n(O Lucas está morto...)",
+        "Isaquelol is next\nhe is gonna to explode...\n\n(Isaquelol é o próximo\nele vai explodir...)",
+        "The only one that will escape,\nis Kitty...\n\n(A única que vai escapar \né a Kibby...)",
+        "I WILL GET YOU SAL...\n\n(EU VOU TE PEGAR SAL...)"
+      ],
+      typingSpeed: 100, // Acelerado levemente para o texto duplo
+      pauseTime: 5000   // Pausa aumentada para 5 segundos entre as frases
+    };
+
+    let lastInteractionTime = performance.now();
+    let audioUnlockTried = false;
+
+    function markInteraction() {
+      lastInteractionTime = performance.now();
+    }
+
+    function clamp(v, min, max) {
+      return Math.max(min, Math.min(max, v));
+    }
+
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
+    }
+
+    function easeInOutCubic(t) {
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    }
+
+    function easeOutQuad(t) {
+      return 1 - (1 - t) * (1 - t);
+    }
+
+    function rand(min, max) {
+      return Math.random() * (max - min) + min;
+    }
+
+    function dist(ax, ay, bx, by) {
+      const dx = bx - ax;
+      const dy = by - ay;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    function distanceToSphere(px, py, sphere) {
+      return dist(px, py, sphere.x, sphere.y);
+    }
+
+    function pointInsideSphere(px, py, sphere) {
+      return distanceToSphere(px, py, sphere) <= sphere.radius + 12;
+    }
+
+    function createSphere(config) {
+      return {
+        ...config,
+        pulseTime: 0,
+        density: 0,
+        absorbedCount: 0,
+        gravityField: config.gravityFieldBase,
+        attractionStrength: 1.1,
+        trembleAmount: 0,
+        renderX: config.x || 0,
+        renderY: config.y || 0,
+        alive: true,
+        opacity: 1,
+        visualScale: 1,
+        mergeBoost: 0,
+        instabilityVisual: 0,
+        freeShapes: [],
+        idleCycleStage: 0,
+        idleStageTimer: 0,
+        idleStarted: false
+      };
+    }
+
+    const blueSphere = createSphere({
+      id: 'blue',
+      x: 0,
+      y: 0,
+      baseRadius: 22,
+      radius: 22,
+      color: 'rgba(70, 150, 255, 0.95)',
+      coreColor: 'rgba(160, 210, 255, 0.95)',
+      glowColor: 'rgba(70, 150, 255, 0.45)',
+      gravityFieldBase: 170
+    });
+
+    const redSphere = createSphere({
+      id: 'red',
+      x: 0,
+      y: 0,
+      baseRadius: 22,
+      radius: 22,
+      color: 'rgba(255, 45, 45, 0.92)',
+      coreColor: 'rgba(255, 155, 155, 0.95)',
+      glowColor: 'rgba(255, 70, 70, 0.50)',
+      gravityFieldBase: 170
+    });
+
+    function resize() {
+      const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
+      canvas.width = Math.floor(window.innerWidth * dpr);
+      canvas.height = Math.floor(window.innerHeight * dpr);
+      canvas.style.width = window.innerWidth + 'px';
+      canvas.style.height = window.innerHeight + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      if (blueSphere.alive && !mergeState.active) {
+        blueSphere.x = window.innerWidth * 0.5;
+        blueSphere.y = window.innerHeight * 0.18;
+        blueSphere.renderX = blueSphere.x;
+        blueSphere.renderY = blueSphere.y;
+      }
+
+      if (redSphere.alive && !mergeState.active) {
+        redSphere.x = window.innerWidth * 0.5;
+        redSphere.y = window.innerHeight * 0.82;
+        redSphere.renderX = redSphere.x;
+        redSphere.renderY = redSphere.y;
+      }
+    }
+
+    window.addEventListener('resize', resize);
+    resize();
+
+    function getAliveSpheres() {
+      return [blueSphere, redSphere].filter(s => s.alive);
+    }
+
+    function getSphereById(id) {
+      if (id === 'blue') return blueSphere;
+      if (id === 'red') return redSphere;
+      return null;
+    }
+
+    function getRandomParticleColor(excludeHueFamily) {
+      const palette = [
+        '#8cff66', '#ffe066', '#ff9cf5', '#9dfffb', '#ffffff',
+        '#ffb366', '#b18cff', '#66ffb3', '#ffd166', '#c7f464'
+      ];
+
+      if (!excludeHueFamily) {
+        return palette[Math.floor(Math.random() * palette.length)];
+      }
+
+      const filtered = palette.filter(c => {
+        if (excludeHueFamily === 'red') return !/^#ff/i.test(c);
+        if (excludeHueFamily === 'blue') return c !== '#9dfffb' && c !== '#b18cff';
+        return true;
+      });
+
+      const pool = filtered.length ? filtered : palette;
+      return pool[Math.floor(Math.random() * pool.length)];
+    }
+
+    function getNearestFeedTarget(x, y) {
+      const alive = getAliveSpheres();
+      if (!alive.length) return null;
+
+      let nearest = null;
+      let best = Infinity;
+
+      for (const sphere of alive) {
+        const d = distanceToSphere(x, y, sphere);
+        if (d < sphere.gravityField && d < best) {
+          best = d;
+          nearest = sphere;
+        }
+      }
+
+      return nearest;
+    }
+
+    function updatePointerPosition(x, y) {
+      pointer.x = x;
+      pointer.y = y;
+    }
+
+    function startPointer(x, y) {
+      pointer.down = true;
+      updatePointerPosition(x, y);
+      markInteraction();
+
+      const clickedSphere =
+        (blueSphere.alive && pointInsideSphere(x, y, blueSphere)) ? blueSphere :
+        (redSphere.alive && pointInsideSphere(x, y, redSphere)) ? redSphere :
+        null;
+
+      if (clickedSphere) {
+        feedConfig.currentTarget = clickedSphere.id;
+        feedConfig.currentHoldColor = getRandomParticleColor(clickedSphere.id);
+      } else {
+        const nearTarget = getNearestFeedTarget(x, y);
+        feedConfig.currentTarget = nearTarget ? nearTarget.id : null;
+        feedConfig.currentHoldColor = nearTarget ? getRandomParticleColor(nearTarget.id) : null;
+      }
+    }
+
+    function endPointer() {
+      pointer.down = false;
+      pointer.activeId = null;
+      feedConfig.currentTarget = null;
+      feedConfig.currentHoldColor = null;
+      feedConfig.spawnAccumulator = 0;
+    }
+
+    async function unlockAudioIfNeeded() {
+      if (audioUnlockTried && sound.unlocked) return;
+      audioUnlockTried = true;
+      await sound.unlock();
+    }
+
+    canvas.addEventListener('pointerdown', async (e) => {
+      e.preventDefault();
+      pointer.activeId = e.pointerId;
+      updatePointerPosition(e.clientX, e.clientY);
+
+      if (canvas.setPointerCapture) {
+        try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+
+      await unlockAudioIfNeeded();
+      startPointer(e.clientX, e.clientY);
+    }, { passive: false });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (pointer.activeId !== null && e.pointerId !== pointer.activeId) return;
+      updatePointerPosition(e.clientX, e.clientY);
+      if (pointer.down) markInteraction();
+    }, { passive: false });
+
+    function releasePointerIfNeeded(e) {
+      if (pointer.activeId !== null && e && e.pointerId !== undefined && e.pointerId !== pointer.activeId) return;
+      if (canvas.releasePointerCapture && pointer.activeId !== null) {
+        try { canvas.releasePointerCapture(pointer.activeId); } catch (_) {}
+      }
+      endPointer();
+    }
+
+    canvas.addEventListener('pointerup', releasePointerIfNeeded, { passive: false });
+    canvas.addEventListener('pointercancel', releasePointerIfNeeded, { passive: false });
+    canvas.addEventListener('lostpointercapture', endPointer, { passive: false });
+
+    window.addEventListener('blur', endPointer);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) endPointer();
+    });
+
+    class Particle {
+      constructor(x, y, color, targetId) {
+        this.x = x;
+        this.y = y;
+        this.radius = rand(7, 13);
+        this.color = color;
+        this.targetId = targetId;
+        this.speed = rand(0.7, 1.5);
+        this.vx = rand(-0.22, 0.22);
+        this.vy = rand(-0.22, 0.22);
+        this.absorbed = false;
+      }
+
+      update() {
+        const target = getSphereById(this.targetId);
+        if (!target || !target.alive) {
+          this.absorbed = true;
+          return;
+        }
+
+        const dx = target.x - this.x;
+        const dy = target.y - this.y;
+        const d2 = dx * dx + dy * dy;
+        const d = Math.sqrt(d2) || 0.0001;
+
+        const grav = clamp((target.attractionStrength * 30) / Math.max(d2, 100), 0, 1.05);
+
+        this.vx += (dx / d) * grav;
+        this.vy += (dy / d) * grav;
+
+        this.vx *= 0.985;
+        this.vy *= 0.985;
+
+        this.x += this.vx + (dx / d) * this.speed;
+        this.y += this.vy + (dy / d) * this.speed;
+
+        if (d < target.baseRadius + 3) {
+          this.absorbed = true;
+          target.absorbedCount += 1;
+          target.density += DENSITY_GAIN_PER_PARTICLE;
+          sound.playAbsorb();
+        }
+      }
+
+      draw() {
+        ctx.save();
+        ctx.shadowBlur = 12;
+        ctx.shadowColor = this.color;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fillStyle = this.color;
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    class FreeShape {
+      constructor(sphere) {
+        const typeOptions = ['triangle', 'square', 'circle', 'star'];
+        this.type = typeOptions[Math.floor(Math.random() * typeOptions.length)];
+
+        const angle = rand(0, Math.PI * 2);
+        const speed = sphere.id === 'blue' ? rand(1.9, 3.1) : rand(1.7, 3.4);
+
+        this.x = sphere.renderX;
+        this.y = sphere.renderY;
+
+        this.vx = Math.cos(angle) * speed;
+        this.vy = Math.sin(angle) * speed;
+
+        this.age = 0;
+        this.life = rand(7000, 10000);
+
+        this.rotation = rand(0, Math.PI * 2);
+        this.spin = rand(-0.018, 0.018);
+
+        this.radius = rand(10, 16);
+        this.growth = rand(0.0025, 0.008);
+
+        this.lineWidth = rand(1.2, 2.0);
+        this.opacity = rand(0.55, 0.95);
+
+        this.ownerId = sphere.id;
+      }
+
+      update(dt) {
+        const mul = dt / 16.666;
+        this.age += dt;
+        this.rotation += this.spin * mul;
+        this.x += this.vx * mul;
+        this.y += this.vy * mul;
+        this.radius += this.growth * dt;
+
+        const fadeStart = this.life * 0.55;
+        if (this.age > fadeStart) {
+          const t = clamp((this.age - fadeStart) / (this.life - fadeStart), 0, 1);
+          this.opacity = 1 - t;
+        }
+      }
+
+      isDead() {
+        return this.age >= this.life || this.opacity <= 0.01;
+      }
+
+      draw(ownerSphere) {
+        const distortion = ownerSphere.id === 'blue'
+          ? 0
+          : ownerSphere.instabilityVisual * 0.55;
+
+        const alpha = this.opacity * 0.9;
+
+        ctx.save();
+        ctx.strokeStyle = ownerSphere.id === 'blue'
+          ? `rgba(210,235,255,${alpha})`
+          : `rgba(255,210,210,${alpha})`;
+        ctx.lineWidth = this.lineWidth;
+
+        ctx.beginPath();
+
+        if (this.type === 'triangle') {
+          drawPolygonShape(this.x, this.y, this.radius, 3, this.rotation, distortion);
+        } else if (this.type === 'square') {
+          drawPolygonShape(this.x, this.y, this.radius, 4, this.rotation, distortion);
+        } else if (this.type === 'circle') {
+          if (ownerSphere.id === 'blue') {
+            ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+          } else {
+            drawDistortedCircle(this.x, this.y, this.radius, distortion);
+          }
+        } else if (this.type === 'star') {
+          drawStarShape(this.x, this.y, this.radius, this.rotation, distortion);
+        }
+
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    function spawnParticleAtPointer(target) {
+      particles.push(new Particle(pointer.x, pointer.y, feedConfig.currentHoldColor, target.id));
+    }
+
+    function updateFeeding(dt) {
+      if (mergeState.active || loreState.active) return; // Bloqueia interação durante a Lore
+      if (!pointer.down || !feedConfig.currentTarget || !feedConfig.currentHoldColor) return;
+
+      const target = getSphereById(feedConfig.currentTarget);
+      if (!target || !target.alive) return;
+
+      const d = distanceToSphere(pointer.x, pointer.y, target);
+      if (d > target.gravityField + 40) return;
+
+      feedConfig.spawnAccumulator += dt;
+
+      while (feedConfig.spawnAccumulator >= feedConfig.spawnInterval) {
+        spawnParticleAtPointer(target);
+        feedConfig.spawnAccumulator -= feedConfig.spawnInterval;
+      }
+    }
+
+    function updateSphereState(dt) {
+      const maxGrowth = window.innerHeight * 0.45;
+
+      if (blueSphere.alive) {
+        blueSphere.pulseTime += dt * 0.0025;
+        blueSphere.radius =
+          (blueSphere.baseRadius + Math.sin(blueSphere.pulseTime * 2.2) * 1.2) * blueSphere.visualScale;
+        blueSphere.trembleAmount = 0;
+        blueSphere.renderX = blueSphere.x;
+        blueSphere.renderY = blueSphere.y;
+        
+        blueSphere.gravityField = blueSphere.gravityFieldBase + Math.min(blueSphere.density * 3.8, maxGrowth);
+        blueSphere.attractionStrength = 1.1 + blueSphere.density * 0.06;
+        blueSphere.mergeBoost *= 0.975; 
+        blueSphere.visualScale = lerp(blueSphere.visualScale, 1 + blueSphere.mergeBoost, 0.15);
+        blueSphere.instabilityVisual = 0;
+      }
+
+      if (redSphere.alive) {
+        redSphere.pulseTime += dt * 0.0033;
+        redSphere.radius =
+          (
+            redSphere.baseRadius +
+            Math.sin(redSphere.pulseTime * 2.1) * 1.8 +
+            Math.sin(redSphere.pulseTime * 6.9) * 0.9
+          ) * redSphere.visualScale;
+
+        const trembleChance = 0.08 + Math.min(redSphere.density * 0.0015, 0.30);
+        const trembleBurst = Math.random() < trembleChance ? rand(1.2, 4.2) : 0.35;
+
+        redSphere.trembleAmount = trembleBurst;
+        redSphere.renderX = redSphere.x + rand(-redSphere.trembleAmount, redSphere.trembleAmount);
+        redSphere.renderY = redSphere.y + rand(-redSphere.trembleAmount, redSphere.trembleAmount);
+
+        redSphere.gravityField = redSphere.gravityFieldBase + Math.min(redSphere.density * 3.8, maxGrowth);
+        redSphere.attractionStrength = 1.1 + redSphere.density * 0.06;
+        redSphere.mergeBoost *= 0.975;
+        redSphere.visualScale = lerp(redSphere.visualScale, 1 + redSphere.mergeBoost, 0.18);
+        redSphere.instabilityVisual = clamp((redSphere.trembleAmount / 4.2) + (redSphere.density / 900), 0, 1);
+      }
+    }
+
+    function resetIdleCycle(sphere) {
+      sphere.idleCycleStage = 0;
+      sphere.idleStageTimer = 0;
+      sphere.idleStarted = false;
+    }
+
+    function burstShapes(sphere, count) {
+      for (let i = 0; i < count; i++) {
+        sphere.freeShapes.push(new FreeShape(sphere));
+      }
+      sound.playShapes();
+    }
+
+    function updateIdleShapes(dt, now) {
+      const idle = !pointer.down && !mergeState.active && (now - lastInteractionTime >= IDLE_TRIGGER_MS);
+
+      for (const sphere of getAliveSpheres()) {
+        if (!idle) {
+          resetIdleCycle(sphere);
+        } else {
+          if (!sphere.idleStarted) {
+            sphere.idleStarted = true;
+            sphere.idleCycleStage = 0;
+            sphere.idleStageTimer = 0;
+            burstShapes(sphere, SHAPE_BURST_A);
+          } else {
+            sphere.idleStageTimer += dt;
+
+            if (sphere.idleCycleStage === 0 && sphere.idleStageTimer >= SHAPE_BURST_WAIT) {
+              sphere.idleCycleStage = 1;
+              sphere.idleStageTimer = 0;
+              burstShapes(sphere, SHAPE_BURST_B);
+            } else if (sphere.idleCycleStage === 1 && sphere.idleStageTimer >= SHAPE_BURST_WAIT) {
+              sphere.idleCycleStage = 0;
+              sphere.idleStageTimer = 0;
+              burstShapes(sphere, SHAPE_BURST_A);
+            }
+          }
+        }
+
+        for (let i = sphere.freeShapes.length - 1; i >= 0; i--) {
+          const shape = sphere.freeShapes[i];
+          shape.update(dt);
+          if (shape.isDead()) {
+            sphere.freeShapes.splice(i, 1);
+          }
+        }
+      }
+    }
+
+    function drawGrid() {
+      const spacing = 42;
+      ctx.strokeStyle = 'rgba(235, 240, 255, 0.14)';
+      ctx.lineWidth = 1;
+
+      const aliveSpheres = getAliveSpheres();
+
+      function distortPoint(x, y) {
+        let px = x;
+        let py = y;
+
+        for (const sphere of aliveSpheres) {
+          const sx = sphere.renderX;
+          const sy = sphere.renderY;
+          const dx = px - sx;
+          const dy = py - sy;
+          const d = Math.sqrt(dx * dx + dy * dy);
+
+          if (d > 0.001 && d < sphere.gravityField) {
+            const influence = (1 - d / sphere.gravityField);
+            const pull = influence * (10 + sphere.density * 0.16 + sphere.mergeBoost * 30);
+            px -= (dx / d) * pull;
+            py -= (dy / d) * pull;
+          }
+        }
+
+        return { x: px, y: py };
+      }
+
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+
+      for (let x = 0; x <= width; x += spacing) {
+        for (let y = 0; y <= height; y += spacing) {
+          const p = distortPoint(x, y);
+
+          if (x + spacing <= width) {
+            const p2 = distortPoint(x + spacing, y);
+            ctx.beginPath();
+            ctx.moveTo(p.x, p.y);
+            ctx.lineTo(p2.x, p2.y);
+            ctx.stroke();
+          }
+
+          if (y + spacing <= height) {
+            const p3 = distortPoint(x, y + spacing);
+            ctx.beginPath();
+            ctx.moveTo(p.x, p.y);
+            ctx.lineTo(p3.x, p3.y);
+            ctx.stroke();
+          }
+        }
+      }
+    }
+
+    function distortAmount(base, distortion) {
+      if (distortion <= 0) return base;
+      return base * (1 + rand(-distortion, distortion));
+    }
+
+    function drawPolygonShape(cx, cy, radius, sides, rotation, distortion) {
+      for (let i = 0; i < sides; i++) {
+        const a = rotation + (Math.PI * 2 * i) / sides;
+        const d = distortAmount(radius, distortion);
+        const x = cx + Math.cos(a) * d;
+        const y = cy + Math.sin(a) * d;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+    }
+
+    function drawStarShape(cx, cy, radius, rotation, distortion) {
+      const inner = radius * 0.45;
+      for (let i = 0; i < 10; i++) {
+        const a = rotation + (Math.PI * i) / 5;
+        const base = i % 2 === 0 ? radius : inner;
+        const d = distortAmount(base, distortion);
+        const x = cx + Math.cos(a) * d;
+        const y = cy + Math.sin(a) * d;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+    }
+
+    function drawDistortedCircle(cx, cy, radius, distortion) {
+      const steps = 32;
+      for (let i = 0; i <= steps; i++) {
+        const a = (Math.PI * 2 * i) / steps;
+        const d = distortAmount(radius, distortion);
+        const x = cx + Math.cos(a) * d;
+        const y = cy + Math.sin(a) * d;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+    }
+
+    function drawFreeShapes(sphere) {
+      if (!sphere.alive || !sphere.freeShapes.length) return;
+      for (const shape of sphere.freeShapes) {
+        shape.draw(sphere);
+      }
+    }
+
+    function drawMergeEnergy() {
+      if (!mergeState.active) return;
+
+      const winner = mergeState.winner;
+      const loser = mergeState.loser;
+      const rawT = clamp(mergeState.progress, 0, 1);
+
+      ctx.save();
+
+      const numLines = Math.floor(rawT * 20) + 3; 
+      
+      for(let i = 0; i < numLines; i++) {
+        ctx.beginPath();
+        ctx.moveTo(winner.renderX, winner.renderY);
+
+        let px = winner.renderX;
+        let py = winner.renderY;
+        const segments = 5;
+        
+        for(let j = 1; j <= segments; j++) {
+          const stepT = j / segments;
+          const targetX = lerp(winner.renderX, loser.renderX, stepT);
+          const targetY = lerp(winner.renderY, loser.renderY, stepT);
+          
+          const jitter = rand(-40, 40) * rawT;
+          const jx = targetX + jitter;
+          const jy = targetY + jitter;
+
+          ctx.lineTo(jx, jy);
+          px = jx;
+          py = jy;
+        }
+        ctx.lineTo(loser.renderX, loser.renderY);
+
+        ctx.strokeStyle = winner.coreColor;
+        ctx.lineWidth = rand(1, 4) * (rawT + 0.5);
+        ctx.globalAlpha = rand(0.3, 0.8);
+        ctx.stroke();
+      }
+
+      if (rawT > 0.1) {
+        const corruptT = clamp((rawT - 0.1) / 0.8, 0, 1);
+        ctx.beginPath();
+        ctx.arc(loser.renderX, loser.renderY, loser.radius + 2, 0, Math.PI * 2);
+        ctx.fillStyle = winner.color;
+        ctx.globalAlpha = corruptT * 0.9;
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    function drawSphere(sphere) {
+      if (!sphere.alive) return;
+
+      const sx = sphere.renderX;
+      const sy = sphere.renderY;
+
+      ctx.save();
+      ctx.globalAlpha = sphere.opacity;
+      ctx.shadowBlur = 24 + Math.min(sphere.density * 0.12, 28) + sphere.mergeBoost * 30;
+      ctx.shadowColor = sphere.glowColor;
+
+      const gradient = ctx.createRadialGradient(
+        sx - sphere.radius * 0.25, sy - sphere.radius * 0.25, sphere.radius * 0.2,
+        sx, sy, sphere.radius * 1.5
+      );
+      gradient.addColorStop(0, sphere.coreColor);
+      gradient.addColorStop(0.35, sphere.color);
+      gradient.addColorStop(1, 'rgba(0,0,0,0)');
+
+      ctx.beginPath();
+      ctx.arc(sx, sy, sphere.radius, 0, Math.PI * 2);
+      ctx.fillStyle = gradient;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(sx, sy, sphere.radius * 0.92, 0, Math.PI * 2);
+      ctx.fillStyle = sphere.color;
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    function updateParticles() {
+      for (let i = particles.length - 1; i >= 0; i--) {
+        particles[i].update();
+        if (particles[i].absorbed) {
+          particles.splice(i, 1);
+        }
+      }
+    }
+
+    function drawParticles() {
+      for (const p of particles) {
+        p.draw();
+      }
+    }
+
+    function startMerge(winner, loser) {
+      mergeState.active = true;
+      mergeState.winner = winner;
+      mergeState.loser = loser;
+      mergeState.progress = 0;
+      mergeState.duration = 5000; 
+      mergeState.startDistance = dist(winner.x, winner.y, loser.x, loser.y);
+      mergeState.angle = Math.atan2(loser.y - winner.y, loser.x - winner.x);
+      mergeState.bonusDensity =
+        loser.density + (loser.absorbedCount * DENSITY_GAIN_PER_PARTICLE) + ABSORB_BONUS;
+
+      markInteraction();
+      sound.playMerge();
+
+      if (feedConfig.currentTarget === loser.id) {
+        feedConfig.currentTarget = winner.id;
+      }
+
+      for (let i = particles.length - 1; i >= 0; i--) {
+        if (particles[i].targetId === loser.id) {
+          particles[i].targetId = winner.id;
+        }
+      }
+    }
+
+    function updateMerge(dt) {
+      if (!mergeState.active) return;
+
+      const winner = mergeState.winner;
+      const loser = mergeState.loser;
+
+      mergeState.progress += dt / mergeState.duration;
+      const rawT = clamp(mergeState.progress, 0, 1);
+
+      if (Math.random() < 0.05 * rawT) {
+         sound.playShapes();
+      }
+
+      let radiusOrbit;
+      
+      if (rawT < 0.7) {
+        const struggleT = rawT / 0.7;
+        radiusOrbit = mergeState.startDistance * (1 - struggleT * 0.2) + Math.sin(struggleT * Math.PI * 15) * 15;
+        mergeState.angle += 0.05 + Math.random() * 0.05;
+        
+        loser.visualScale = 1 + rand(-0.15, 0.15); 
+        winner.mergeBoost = Math.max(winner.mergeBoost, rawT * 1.5);
+      } else {
+        const consumeT = (rawT - 0.7) / 0.3;
+        const easeC = easeInOutCubic(consumeT);
+        radiusOrbit = mergeState.startDistance * 0.8 * (1 - easeC);
+        mergeState.angle += 0.1 + consumeT * 0.3;
+        
+        loser.visualScale = lerp(1, 0.05, consumeT);
+        loser.opacity = lerp(1, 0, consumeT);
+        winner.mergeBoost = Math.max(winner.mergeBoost, consumeT * 3.0); 
+      }
+
+      const jitter = rawT < 0.8 ? (rawT * 25) : 5;
+      
+      loser.x = winner.x + Math.cos(mergeState.angle) * radiusOrbit;
+      loser.y = winner.y + Math.sin(mergeState.angle) * radiusOrbit;
+      
+      loser.renderX = loser.x + rand(-jitter, jitter);
+      loser.renderY = loser.y + rand(-jitter, jitter);
+
+      winner.renderX = winner.x + rand(-winner.mergeBoost * 3, winner.mergeBoost * 3);
+      winner.renderY = winner.y + rand(-winner.mergeBoost * 3, winner.mergeBoost * 3);
+
+      if (rawT >= 1) {
+        winner.density += mergeState.bonusDensity;
+        winner.absorbedCount += loser.absorbedCount + 1;
+        
+        winner.mergeBoost = 4.5; 
+
+        loser.alive = false;
+        loser.opacity = 0;
+        loser.visualScale = 0.1;
+
+        // Se o vermelho vencer, inicia a LORE
+        if (winner.id === 'red') {
+          loreState.active = true;
+          loreState.phase = -1; // Entra na espera de 7 segundos
+          loreState.timer = 0;
+        }
+
+        mergeState.active = false;
+        mergeState.winner = null;
+        mergeState.loser = null;
+      }
+    }
+
+    function updateSphereAttraction() {
+      if (mergeState.active) return;
+      if (!blueSphere.alive || !redSphere.alive) return;
+
+      const dx = redSphere.x - blueSphere.x;
+      const dy = redSphere.y - blueSphere.y;
+      const d2 = dx * dx + dy * dy;
+      const d = Math.sqrt(d2) || 0.0001;
+
+      const mutualTriggerDistance =
+        (blueSphere.gravityField * 0.75) + (redSphere.gravityField * 0.75);
+
+      const combinedPull =
+        (blueSphere.attractionStrength + redSphere.attractionStrength) *
+        (30 + (blueSphere.density + redSphere.density) * 0.15);
+
+      if (d < mutualTriggerDistance) {
+        const force = clamp(combinedPull / Math.max(d2, 600), 0, 1.8);
+
+        const nx = dx / d;
+        const ny = dy / d;
+
+        blueSphere.x += nx * force * 0.9;
+        blueSphere.y += ny * force * 0.9;
+
+        redSphere.x -= nx * force * 0.9;
+        redSphere.y -= ny * force * 0.9;
+      }
+
+      const absorbDistance = blueSphere.radius + redSphere.radius + 4;
+      if (d < absorbDistance) {
+        let winner = null;
+        let loser = null;
+
+        if (blueSphere.density > redSphere.density) {
+          winner = blueSphere;
+          loser = redSphere;
+        } else if (redSphere.density > blueSphere.density) {
+          winner = redSphere;
+          loser = blueSphere;
+        } else {
+          winner = Math.random() < 0.5 ? blueSphere : redSphere;
+          loser = winner === blueSphere ? redSphere : blueSphere;
+        }
+
+        startMerge(winner, loser);
+      }
+    }
+
+    // Função de atualização do texto
+    function updateLore(dt) {
+      if (!loreState.active) return;
+
+      loreState.timer += dt;
+
+      // Fase -1: Espera de 7 segundos
+      if (loreState.phase === -1) {
+        if (loreState.timer >= 7000) {
+          loreState.phase = 0;
+          loreState.timer = 0;
+          loreState.charIndex = 0;
+          loreState.displayedText = "";
+        }
+        return;
+      }
+
+      // Fases 0 a 3: Digitando as frases
+      if (loreState.phase < loreState.texts.length) {
+        const fullText = loreState.texts[loreState.phase];
+
+        if (loreState.charIndex < fullText.length) {
+          if (loreState.timer > loreState.typingSpeed) {
+            const char = fullText[loreState.charIndex];
+            loreState.displayedText += char;
+            loreState.charIndex++;
+            loreState.timer = 0;
+            
+            if (char !== ' ' && char !== '\n') {
+                sound.playType();
+            }
+          }
+        } else {
+          // Terminou de digitar a frase, pausa de 5 segundos
+          if (loreState.timer > loreState.pauseTime) {
+            loreState.phase++;
+            loreState.timer = 0;
+            loreState.charIndex = 0;
+            loreState.displayedText = "";
+          }
+        }
+      }
+    }
+
+    // Função de desenho do texto
+    function drawLore() {
+      if (!loreState.active || loreState.phase === -1) return;
+
+      ctx.save();
+      const fontSize = clamp(window.innerWidth * 0.045, 14, 26);
+      ctx.font = `${fontSize}px 'Courier New', Courier, monospace`;
+      
+      // O vermelho padrão do terminal para dar o ar assustador
+      ctx.fillStyle = "rgba(255, 75, 75, 0.95)";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.shadowColor = "rgba(255, 45, 45, 0.8)";
+      ctx.shadowBlur = 8;
+
+      let cursor = "";
+      if (loreState.phase < loreState.texts.length) {
+         if (loreState.charIndex >= loreState.texts[loreState.phase].length) {
+             cursor = (Math.floor(performance.now() / 500) % 2 === 0) ? "_" : "";
+         } else {
+             cursor = "_";
+         }
+      } else {
+         cursor = (Math.floor(performance.now() / 500) % 2 === 0) ? "_" : "";
+      }
+
+      const lines = (loreState.displayedText + cursor).split('\n');
+      const lineHeight = fontSize * 1.5;
+      
+      const startY = window.innerHeight * 0.8 - ((lines.length - 1) * lineHeight / 2);
+
+      for (let i = 0; i < lines.length; i++) {
+        // Se a linha começar com parenteses, é a tradução, podemos mudar a cor ligeiramente para distinguir
+        if (lines[i].trim().startsWith("(")) {
+          ctx.fillStyle = "rgba(255, 150, 150, 0.75)"; // Tradução um pouco mais pálida/suave
+        } else {
+          ctx.fillStyle = "rgba(255, 75, 75, 0.95)"; // Inglês mais vibrante
+        }
+        ctx.fillText(lines[i], window.innerWidth / 2, startY + (i * lineHeight));
+      }
+
+      ctx.restore();
+    }
+
+    const sound = {
+      unlocked: false,
+      background: null,
+
+      FILES: {
+        background: 'sounds/background_loop.wav',
+        absorb: 'sounds/absorb.wav',
+        shapes: 'sounds/shapes.wav',
+        merge: 'sounds/merge.wav',
+        type: 'sounds/type.wav'
+      },
+
+      init() {
+        if (this.background) return;
+
+        this.background = new Audio(this.FILES.background);
+        this.background.loop = true;
+        this.background.preload = 'auto';
+        this.background.volume = 0.35;
+
+        this.background.playsInline = true;
+        this.background.setAttribute('playsinline', '');
+        this.background.setAttribute('webkit-playsinline', '');
+      },
+
+      async attemptAutoplay() {
+        this.init();
+        try {
+          await this.background.play();
+          this.background.muted = false;
+          this.unlocked = true;
+        } catch (error) {
+          this.unlocked = false;
+        }
+      },
+
+      async unlock() {
+        if (this.unlocked) return;
+        this.init();
+
+        try {
+          this.background.muted = true;
+          await this.background.play();
+          this.background.pause();
+          this.background.currentTime = 0;
+          this.background.muted = false;
+          this.unlocked = true;
+          this.playBackground();
+        } catch (_) {
+          this.unlocked = false;
+        }
+      },
+
+      async playBackground() {
+        if (!this.background) this.init();
+        if (!this.unlocked) return;
+
+        try {
+          if (this.background.paused) {
+            await this.background.play();
+          }
+        } catch (_) {}
+      },
+
+      createOneShot(src, volume) {
+        const audio = new Audio(src);
+        audio.preload = 'auto';
+        audio.volume = volume;
+        audio.playsInline = true;
+        audio.setAttribute('playsinline', '');
+        audio.setAttribute('webkit-playsinline', '');
+        return audio;
+      },
+
+      async playAbsorb() {
+        if (!this.unlocked) return;
+        try {
+          const a = this.createOneShot(this.FILES.absorb, 0.5);
+          a.currentTime = 0;
+          await a.play();
+        } catch (_) {}
+      },
+
+      async playShapes() {
+        if (!this.unlocked) return;
+        try {
+          const a = this.createOneShot(this.FILES.shapes, 0.35);
+          a.currentTime = 0;
+          await a.play();
+        } catch (_) {}
+      },
+
+      async playMerge() {
+        if (!this.unlocked) return;
+        try {
+          const a = this.createOneShot(this.FILES.merge, 0.7);
+          a.currentTime = 0;
+          await a.play();
+        } catch (_) {}
+      },
+
+      async playType() {
+        if (!this.unlocked) return;
+        try {
+          const a = this.createOneShot(this.FILES.type, 0.4);
+          await a.play();
+        } catch (_) {}
+      }
+    };
+
+    window.addEventListener('load', () => {
+      sound.attemptAutoplay();
+    }, { once: true });
+
+    document.addEventListener('pointerdown', unlockAudioIfNeeded, { passive: true });
+    document.addEventListener('touchstart', unlockAudioIfNeeded, { passive: true });
+    document.addEventListener('click', unlockAudioIfNeeded, { passive: true });
+
+    let lastTime = performance.now();
+
+    function animate(now) {
+      let dt = now - lastTime;
+      lastTime = now;
+      dt = clamp(dt, 0, 33);
+
+      ctx.fillStyle = 'rgb(3, 4, 5)';
+      ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+
+      updateSphereState(dt);
+      updateFeeding(dt);
+      updateParticles();
+      updateSphereAttraction();
+      updateMerge(dt);
+      updateIdleShapes(dt, now);
+      updateLore(dt);
+
+      drawGrid();
+      drawParticles();
+      drawMergeEnergy();
+      drawFreeShapes(blueSphere);
+      drawFreeShapes(redSphere);
+      drawSphere(blueSphere);
+      drawSphere(redSphere);
+      drawLore();
+
+      requestAnimationFrame(animate);
+    }
+
+    requestAnimationFrame(animate);
+  </script>
+
+</body>
+</html>
